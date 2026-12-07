@@ -228,6 +228,16 @@ function fmtDur(s){ s=Math.max(0,Math.round(s)); const h=Math.floor(s/3600), m=M
 function fmtClock(s){ s=Math.max(0,Math.floor(s)); return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0'); }
 function qBy(set,num){ return QUESTIONS.find(q=>q.set===set && q.num===num); }
 function keyFor(set,num){ return (keys[String(set)]||{})[String(num)] || ''; }
+/* 答案唯一键：错题重练会混合多套卷，不同套的「第 N 题」题号相同，必须用「套-题号」区分 */
+function qid(q){ return q.set+'-'+q.num; }
+function ansFor(answers, q){
+  if(!answers) return '';
+  if(Object.prototype.hasOwnProperty.call(answers, qid(q))) return answers[qid(q)] || '';
+  /* 兼容旧版本数据：旧版整套/错题重练都只按题号存答案（错题重练跨套会串答案），旧记录/旧草稿仍按题号回退读取 */
+  return answers[q.num] || '';
+}
+/* 是否为旧版本「只按题号」保存的答案（新版本一律用「套-题号」） */
+function isLegacyAnswers(answers){ return Object.keys(answers||{}).some(k=>!/^\d+-\d+$/.test(k)); }
 function scoreOne(q, yours, correct){
   if(!correct) return null;
   if(!yours) return 0;
@@ -239,14 +249,16 @@ function scoreOne(q, yours, correct){
 }
 function evaluate(qlist, answers){
   let score=0, max=0, correctCount=0, wrong=[], unanswered=[], hasKey=false, keyMissing=[];
+  const multiSet=new Set(qlist.map(q=>q.set)).size>1; /* 错题重练混合多套时，题号要带套卷号才不重复 */
   qlist.forEach(q=>{
-    const correct=keyFor(q.set,q.num); const yours=answers[q.num]||answers[q.set+'-'+q.num]||'';
+    const correct=keyFor(q.set,q.num); const yours=ansFor(answers,q);
+    const label = multiSet ? qid(q) : q.num;
     const pts = q.type==='single'?1:2; max+=pts;
     if(correct){ hasKey=true; const s=scoreOne(q,yours,correct); score+=s;
       if(s===pts) correctCount++;
       else wrong.push({set:q.set,num:q.num,yours:yours||'未答',correct,stem:q.stem,score:s,max:pts});
-      if(!yours) unanswered.push(q.num);
-    } else { keyMissing.push(q.num); if(!yours) unanswered.push(q.num); }
+      if(!yours) unanswered.push(label);
+    } else { keyMissing.push(label); if(!yours) unanswered.push(label); }
   });
   return {score: hasKey?score:null, max, correctCount, wrong, unanswered, hasKey, keyMissing, total:qlist.length};
 }
@@ -282,10 +294,13 @@ function renderHome(){
   grid.querySelectorAll('[data-start]').forEach(b=>b.addEventListener('click',()=>startPractice(parseInt(b.dataset.start))));
   grid.querySelectorAll('[data-key]').forEach(b=>b.addEventListener('click',()=>{ document.getElementById('keySet').value=b.dataset.key; showView('key'); }));
   const draft=load(ukey(LS_DRAFT),null);
-  document.getElementById('resumeBox').innerHTML = draft ? '<div class="notice">你有一次未交卷的练习（'+draft.title+'，已答 '+Object.keys(draft.answers).length+'/'+draft.qlist.length+' 题，'+fmtDate(draft.startedAt)+'开始）。<button class="btn small" id="btnResume">继续做</button> <button class="btn secondary small" id="btnDropDraft">丢弃</button></div>' : '';
+  document.getElementById('resumeBox').innerHTML = draft ? '<div class="notice">你有一次未交卷的练习（'+draft.title+'，已答 '+draft.qlist.filter(x=>ansFor(draft.answers,x)).length+'/'+draft.qlist.length+' 题，'+fmtDate(draft.startedAt)+'开始）。<button class="btn small" id="btnResume">继续做</button> <button class="btn secondary small" id="btnDropDraft">丢弃</button></div>' : '';
   if(draft){ document.getElementById('btnResume').onclick=resumeDraft; document.getElementById('btnDropDraft').onclick=()=>{ localStorage.removeItem(ukey(LS_DRAFT)); renderHome(); }; }
   const wb=wrongBook();
-  document.getElementById('wrongSummary').textContent = wb.length ? '已判分错题共 '+wb.length+' 道（去重后），可只练这些题。' : '还没有已判分的错题。';
+  { const skipped=legacyWrongCount();
+    document.getElementById('wrongSummary').textContent = wb.length
+      ? '已判分错题共 '+wb.length+' 道（去重后），可只练这些题。'+(skipped?'（另有 '+skipped+' 次旧版错题重练记录因答案串题无法还原，未计入）':'')
+      : (skipped ? '旧版本的错题重练记录答案已串题、无法还原，暂无可用的错题，请重新练一次。' : '还没有已判分的错题。'); }
   document.getElementById('btnWrongPractice').disabled = !wb.length;
   const recent=history.slice(0,3);
   document.getElementById('recentList').innerHTML = recent.length ? recent.map(h=>'<p>'+fmtDate(h.endedAt)+' · '+esc(h.title)+' · 用时 '+fmtDur(h.durationSec)+' · '+(h.score==null?'未判分（未录答案）':h.score+' / '+h.max+' 分')+' · 错 '+h.wrong.length+' 题</p>').join('') : '<p class="muted">暂无记录。</p>';
@@ -306,7 +321,20 @@ function startWrongPractice(){
 function resumeDraft(){
   const d=load(ukey(LS_DRAFT),null); if(!d) return;
   const qlist=d.qlist.map(id=>qBy(id.set,id.num)).filter(Boolean);
-  session={title:d.title, set:d.set, mode:d.mode, qlist, answers:d.answers||{}, startedAt:d.startedAt, elapsed:d.elapsed||0, paused:false, timerStart:Date.now()};
+  const src=d.answers||{};
+  const answers={};
+  /* 兼容旧版本草稿：旧版只按题号存答案，错题重练跨套同题号会互相串；
+     能唯一对应的答案迁移成「套-题号」键，无法确定归属的丢弃并提示 */
+  const legacy = isLegacyAnswers(src);
+  if(legacy && d.mode==='wrong'){
+    const cnt={}; qlist.forEach(q=>{ cnt[q.num]=(cnt[q.num]||0)+1; });
+    let dropped=0;
+    qlist.forEach(q=>{ const v=ansFor(src,q); if(!v) return; if(cnt[q.num]===1) answers[qid(q)]=v; else dropped++; });
+    if(dropped) setTimeout(()=>alert('已恢复旧草稿。旧版本错题重练会把不同套里题号相同的答案混在一起，其中有 '+dropped+' 道无法确定属于哪一套，已清空，请重新作答。'), 60);
+  } else {
+    qlist.forEach(q=>{ const v=ansFor(src,q); if(v) answers[qid(q)]=v; });
+  }
+  session={title:d.title, set:d.set, mode:d.mode, qlist, answers, startedAt:d.startedAt, elapsed:d.elapsed||0, paused:false, timerStart:Date.now()};
   showPractice();
 }
 function showPractice(){
@@ -336,31 +364,34 @@ function saveDraft(){
 }
 function renderQuestions(){
   const list=document.getElementById('questionList'); list.innerHTML='';
+  const multiSet=new Set(session.qlist.map(q=>q.set)).size>1; /* 错题重练混合多套时为每道题标注套卷 */
   session.qlist.forEach((q,idx)=>{
     const card=document.createElement('div'); card.className='qcard'; card.id='q-'+q.set+'-'+q.num;
-    const yours=session.answers[q.num]||'';
-    card.innerHTML='<div class="qhead"><span class="qnum">第 '+q.num+' 题</span><span class="badge">'+(q.type==='single'?'单选 · 1 分':'多选 · 2 分')+'</span>'+(session.mode==='wrong'?'<span class="badge grey">第'+CN[q.set-1]+'套</span>':'')+'</div>'
+    const yours=ansFor(session.answers,q);
+    card.innerHTML='<div class="qhead"><span class="qnum">第 '+q.num+' 题</span><span class="badge">'+(q.type==='single'?'单选 · 1 分':'多选 · 2 分')+'</span>'+(multiSet?'<span class="badge grey">第'+CN[q.set-1]+'套</span>':'')+'</div>'
       +'<p class="stem">'+esc(q.stem)+'</p>'
-      + ((session.perms && session.perms[q.set+'-'+q.num]) || q.options.map((_,i)=>i)).map(oi=>{ const L='ABCD'[oi]; const sel=yours.includes(L);
+      + ((session.perms && session.perms[qid(q)]) || q.options.map((_,i)=>i)).map(oi=>{ const L='ABCD'[oi]; const sel=yours.includes(L);
         return '<button class="opt'+(sel?' sel':'')+'" data-q="'+q.num+'" data-set="'+q.set+'" data-letter="'+L+'"><span class="letter">'+L+'.</span><span>'+esc(q.options[oi])+'</span></button>'; }).join('');
     list.appendChild(card);
   });
   list.querySelectorAll('.opt').forEach(b=>b.addEventListener('click',()=>{
     const q=session.qlist.find(x=>x.num===parseInt(b.dataset.q) && x.set===parseInt(b.dataset.set));
-    const L=b.dataset.letter; let cur=session.answers[q.num]||'';
+    const L=b.dataset.letter; let cur=ansFor(session.answers,q);
     if(q.type==='single'){ cur = cur===L ? '' : L; }
     else { cur = cur.includes(L) ? cur.replace(L,'') : (cur+L).split('').sort().join(''); }
-    session.answers[q.num]=cur; saveDraft(); renderQuestions(); updateProgress();
+    if(cur){ session.answers[qid(q)]=cur; } else { delete session.answers[qid(q)]; delete session.answers[q.num]; }
+    saveDraft(); renderQuestions(); updateProgress();
   }));
 }
 function updateProgress(){
-  const ans=Object.values(session.answers).filter(v=>v).length;
+  const ans=session.qlist.filter(q=>ansFor(session.answers,q)).length;
   document.getElementById('progressText').textContent='已答 '+ans+' / '+session.qlist.length;
   document.getElementById('progressBar').style.width=(ans/session.qlist.length*100)+'%';
 }
 document.getElementById('btnSheet').addEventListener('click',()=>{
   const g=document.getElementById('sheetGrid'); g.innerHTML='';
-  session.qlist.forEach(q=>{ const b=document.createElement('button'); b.textContent=q.num; if(session.answers[q.num]) b.classList.add('ans');
+  const multiSet=new Set(session.qlist.map(q=>q.set)).size>1;
+  session.qlist.forEach(q=>{ const b=document.createElement('button'); b.textContent=multiSet? qid(q) : q.num; b.title='第'+CN[q.set-1]+'套 第'+q.num+'题'; if(ansFor(session.answers,q)) b.classList.add('ans');
     b.onclick=()=>{ document.getElementById('sheetModal').classList.add('hidden'); document.getElementById('q-'+q.set+'-'+q.num).scrollIntoView({behavior:'smooth',block:'start'}); };
     g.appendChild(b); });
   document.getElementById('sheetModal').classList.remove('hidden');
@@ -428,13 +459,18 @@ function showResult(att){
     }).join('')
     : '<p class="muted">本次没有错题，全部答对或未判分。</p>';
   const qlist=att.qlist.map(id=>qBy(id.set,id.num)).filter(Boolean);
+  const multiSet=new Set(qlist.map(q=>q.set)).size>1;
+  /* 旧版本记录：错题重练只按题号存答案，跨套同题号会串，这条老记录无法准确还原 */
+  if(att.mode==='wrong' && isLegacyAnswers(att.answers)){
+    card.innerHTML+='<p class="small" style="color:var(--bad)">这条记录由旧版本保存：旧版错题重练只按题号存答案，不同套同题号的答案会互相混淆，因此下面显示的“你选”可能不是当时真实选择，无法准确还原。建议重新练一次错题。</p>';
+  }
   document.getElementById('reviewList').innerHTML = qlist.map(q=>{
-    const yours=att.answers[q.num]||''; const correct=keyFor(q.set,q.num);
+    const yours=ansFor(att.answers,q); const correct=keyFor(q.set,q.num);
     let mark='';
     if(correct){ const s=scoreOne(q,yours,correct); mark = s===(q.type==='single'?1:2) ? '<span style="color:var(--ok)">✓ 对</span>' : '<span style="color:var(--bad)">✗ 错（'+s+'分）</span>'; }
     else mark='<span class="muted">未录答案</span>';
     const wrongHere = correct && scoreOne(q,yours,correct)!==(q.type==='single'?1:2);
-    return '<div class="card"><strong>第 '+q.num+' 题</strong> '+mark+'<br><span class="muted">'+esc(q.stem)+'</span><br>你选：<strong>'+esc(yours||'未答')+'</strong>'+(correct?'　正确答案：<strong>'+esc(correct)+'</strong>':'')+optionReviewHtml(q, yours, correct)+(wrongHere?explHtml(q.set, q.num, yours, correct):'')+'</div>';
+    return '<div class="card"><strong>第 '+q.num+' 题</strong>'+(multiSet?'（第'+CN[q.set-1]+'套）':'')+' '+mark+'<br><span class="muted">'+esc(q.stem)+'</span><br>你选：<strong>'+esc(yours||'未答')+'</strong>'+(correct?'　正确答案：<strong>'+esc(correct)+'</strong>':'')+optionReviewHtml(q, yours, correct)+(wrongHere?explHtml(q.set, q.num, yours, correct):'')+'</div>';
   }).join('');
   document.getElementById('btnBackHome').onclick=()=>showView('home');
   document.getElementById('btnGoHistory').onclick=()=>showView('history');
@@ -443,16 +479,21 @@ function showResult(att){
 <script>
 function wrongBook(){
   const map=new Map();
-  history.forEach(h=>{ (h.wrong||[]).forEach(w=>{ if(w.correct) map.set(w.set+'-'+w.num, w); }); });
+  /* 旧版本「错题重练」只按题号存答案，跨套同题号互相串，wrong 列表不可信，不能进错题本；
+     整套练习的旧记录答案按题号唯一，仍然有效 */
+  history.forEach(h=>{ if(h.mode==='wrong' && isLegacyAnswers(h.answers)) return;
+    (h.wrong||[]).forEach(w=>{ if(w.correct) map.set(w.set+'-'+w.num, w); }); });
   return [...map.values()].sort((a,b)=> a.set-b.set || a.num-b.num);
 }
+function legacyWrongCount(){ return history.filter(h=>h.mode==='wrong' && isLegacyAnswers(h.answers)).length; }
 function renderHistory(){
   const sel=document.getElementById('historyFilter');
   if(sel.options.length<=1){ for(let s=1;s<=8;s++){ const o=document.createElement('option'); o.value=s; o.textContent='第'+CN[s-1]+'套'; sel.appendChild(o); } }
   const f=sel.value;
   const list=history.filter(h=>!f || String(h.set)===f);
   document.getElementById('historyList').innerHTML = list.length ? list.map(h=>{
-    const wrongStr=h.wrong.length ? h.wrong.map(w=>'第'+w.num+'题：你选'+w.yours+(w.correct?'/正确答案'+w.correct:'')).join('；') : '无';
+    const multiSet=new Set((h.qlist||[]).map(x=>x.set)).size>1;
+    const wrongStr=h.wrong.length ? h.wrong.map(w=>((w.set&&multiSet)?'第'+CN[w.set-1]+'套':'')+'第'+w.num+'题：你选'+w.yours+(w.correct?'/正确答案'+w.correct:'')).join('；') : '无';
     return '<div class="card"><strong>'+esc(h.title)+'</strong> · '+fmtDate(h.endedAt)+'<br>用时 '+fmtDur(h.durationSec)+' · '+(h.score==null?'未判分':h.score+' / '+h.max+' 分 · 答对 '+h.correctCount+'/'+h.total+' 题')+'<br><span class="muted">错题：'+esc(wrongStr)+'</span><br><div class="flex" style="margin-top:8px"><button class="btn secondary small" data-rescore="'+h.id+'">重新判分</button><button class="btn secondary small" data-del="'+h.id+'">删除</button><button class="btn secondary small" data-viewatt="'+h.id+'">查看详情</button></div></div>';
   }).join('') : '<p class="muted">暂无记录。</p>';
   document.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>{ if(confirm('删除这条记录？')){ history=history.filter(h=>h.id!==b.dataset.del); save(ukey(LS_HIS),history); renderHistory(); } });
@@ -469,7 +510,8 @@ function renderHistory(){
 document.getElementById('historyFilter').addEventListener('change', renderHistory);
 document.getElementById('btnExportCsv').addEventListener('click',()=>{
   const rows=[['刷题时间','套卷','用时（秒）','得分','满分','答对题数','总题数','错题（题号:你选/正确答案）']];
-  history.forEach(h=>rows.push([fmtDate(h.endedAt),h.title,h.durationSec,h.score==null?'':h.score,h.max,h.correctCount,h.total, h.wrong.map(w=>w.num+':'+w.yours+'/'+(w.correct||'')).join('; ')]));
+  history.forEach(h=>{ const multiSet=new Set((h.qlist||[]).map(x=>x.set)).size>1;
+    rows.push([fmtDate(h.endedAt),h.title,h.durationSec,h.score==null?'':h.score,h.max,h.correctCount,h.total, h.wrong.map(w=>((w.set&&multiSet)?'第'+CN[w.set-1]+'套':'')+'第'+w.num+'题:'+w.yours+'/'+(w.correct||'')).join('; ')]); });
   const csv='\ufeff'+rows.map(r=>r.map(c=>'"'+String(c).replace(/"/g,'""')+'"').join(',')).join('\n');
   download(new Blob([csv],{type:'text/csv;charset=utf-8'}),'xiaoba-history.csv');
 });
@@ -477,10 +519,12 @@ function download(blob, name){ const a=document.createElement('a'); a.href=URL.c
 
 function renderWrong(){
   const wb=wrongBook();
-  document.getElementById('wrongList').innerHTML = wb.length ? wb.map(w=>{
+  const skipped=legacyWrongCount();
+  const tip = skipped ? '<p class="small" style="color:var(--bad)">另有 '+skipped+' 次旧版本的错题重练记录：旧版只按题号存答案，不同套同题号会互相串，无法准确还原，已不计入错题本。建议重新练一次错题。</p>' : '';
+  document.getElementById('wrongList').innerHTML = tip + (wb.length ? wb.map(w=>{
     const q=qBy(w.set,w.num);
     return '<div class="card"><strong>第'+CN[w.set-1]+'套 第 '+w.num+' 题</strong><br><span class="muted">'+esc(q?q.stem:w.stem)+'</span><br>你选：<strong style="color:var(--bad)">'+esc(w.yours)+'</strong>　正确答案：<strong style="color:var(--ok)">'+esc(w.correct)+'</strong>'+(q?optionReviewHtml(q, w.yours, w.correct):'')+explHtml(w.set, w.num, w.yours, w.correct)+'</div>';
-  }).join('') + '<button class="btn" id="btnWrong2">只练这些错题</button>' : '<p class="muted">暂无错题。</p>';
+  }).join('') + '<button class="btn" id="btnWrong2">只练这些错题</button>' : '<p class="muted">暂无错题。</p>');
   const b=document.getElementById('btnWrong2'); if(b) b.onclick=startWrongPractice;
 }
 
